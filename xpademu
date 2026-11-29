@@ -5,54 +5,55 @@ import sys
 import os
 import glob
 import json
+import errno
 import threading
 import selectors
-from evdev import UInput, AbsInfo, ecodes as e, InputDevice, list_devices
+from evdev import UInput, AbsInfo, ecodes as e, InputDevice, list_devices, ff
 import pyinotify
 
-xpad_inputs = {
-    e.EV_KEY: [
-        e.BTN_SOUTH, e.BTN_EAST, e.BTN_NORTH, e.BTN_WEST,
-        e.BTN_TL, e.BTN_TR, e.BTN_SELECT, e.BTN_START, e.BTN_MODE,
-        e.BTN_THUMBL, e.BTN_THUMBR
-    ],
-    e.EV_ABS: [
-        (e.ABS_X, AbsInfo(value=0, min=-32767, max=32767, fuzz=16, flat=128, resolution=0)),
-        (e.ABS_Y, AbsInfo(value=0, min=-32767, max=32767, fuzz=16, flat=128, resolution=0)),
-        (e.ABS_RX, AbsInfo(value=0, min=-32767, max=32767, fuzz=16, flat=128, resolution=0)),
-        (e.ABS_RY, AbsInfo(value=0, min=-32767, max=32767, fuzz=16, flat=128, resolution=0)),
-        (e.ABS_Z, AbsInfo(value=0, min=0, max=255, fuzz=0, flat=0, resolution=0)),
-        (e.ABS_RZ, AbsInfo(value=0, min=0, max=255, fuzz=0, flat=0, resolution=0)),
-        (e.ABS_HAT0X, AbsInfo(value=0, min=-1, max=1, fuzz=0, flat=0, resolution=0)),
-        (e.ABS_HAT0Y, AbsInfo(value=0, min=-1, max=1, fuzz=0, flat=0, resolution=0)),
-    ]
+xpad_device = {
+    "vendor": 0x045e,
+    "product": 0x028e,
+    "version": 0x110,
+    "inputs": {
+        e.EV_KEY: [
+            e.BTN_SOUTH, e.BTN_EAST, e.BTN_NORTH, e.BTN_WEST,
+            e.BTN_TL, e.BTN_TR, e.BTN_SELECT, e.BTN_START, e.BTN_MODE,
+            e.BTN_THUMBL, e.BTN_THUMBR
+        ],
+        e.EV_ABS: [
+            (e.ABS_X, AbsInfo(value=0, min=-32767, max=32767, fuzz=16, flat=128, resolution=0)),
+            (e.ABS_Y, AbsInfo(value=0, min=-32767, max=32767, fuzz=16, flat=128, resolution=0)),
+            (e.ABS_RX, AbsInfo(value=0, min=-32767, max=32767, fuzz=16, flat=128, resolution=0)),
+            (e.ABS_RY, AbsInfo(value=0, min=-32767, max=32767, fuzz=16, flat=128, resolution=0)),
+            (e.ABS_Z, AbsInfo(value=0, min=0, max=255, fuzz=0, flat=0, resolution=0)),
+            (e.ABS_RZ, AbsInfo(value=0, min=0, max=255, fuzz=0, flat=0, resolution=0)),
+            (e.ABS_HAT0X, AbsInfo(value=0, min=-1, max=1, fuzz=0, flat=0, resolution=0)),
+            (e.ABS_HAT0Y, AbsInfo(value=0, min=-1, max=1, fuzz=0, flat=0, resolution=0)),
+        ],
+        e.EV_FF: [
+            e.FF_RUMBLE,
+        ]
+    }
 }
 
-def axis_to_axis(val, src_min, src_max, tgt_min, tgt_max, center=None, deadzone=0):
-    if center is None:
-        center = (src_min + src_max) / 2
+def axis_to_axis(val, src_min, src_max, tgt_min, tgt_max, neutral=None, deadzone=0):
+    if neutral is None:
+        neutral = (src_min + src_max) / 2
 
-    # Clamp value to source range
     val = max(src_min, min(val, src_max))
 
-    # Check if the axis is centered (i.e., center lies strictly between min and max)
-    if src_min < center < src_max:
-        # Apply deadzone around the center
-        if abs(val - center) <= deadzone:
+    if src_min < neutral < src_max:
+        if abs(val - neutral) <= deadzone:
             return 0
-
-        if val < center:
-            # Map lower half [src_min, center] to [tgt_min, 0]
-            norm = (val - src_min) / (center - src_min)
+        if val < neutral:
+            norm = (val - src_min) / (neutral - src_min)
             res = int(tgt_min + norm * (-tgt_min))
         else:
-            # Map upper half [center, src_max] to [0, tgt_max]
-            norm = (val - center) / (src_max - center)
+            norm = (val - neutral) / (src_max - neutral)
             res = int(norm * tgt_max)
-
         return max(tgt_min, min(res, tgt_max))
 
-    # Standard linear mapping for non-centered axes
     norm = (val - src_min) / (src_max - src_min)
     res = int(tgt_min + norm * (tgt_max - tgt_min))
     return max(tgt_min, min(res, tgt_max))
@@ -88,7 +89,7 @@ def parse_config_mappings(config):
                 "target": tgt_code,
                 "min": ax["min"],
                 "max": ax["max"],
-                "center": ax.get("center"),
+                "neutral": ax.get("neutral"),
                 "deadzone": ax.get("deadzone", 0)
             }
 
@@ -105,8 +106,283 @@ def parse_config_mappings(config):
 
     return axes_config, buttons_config
 
+class RumbleHandler:
+    def __init__(self, config=None, prefix="", device_id="", virtual_rumble=None):
+        rumble_cfg = (config or {}).get("rumble")
+        is_dict = isinstance(rumble_cfg, dict)
+        self.enabled = bool(rumble_cfg.get("enabled", True)) if is_dict else True
+        raw_rh = rumble_cfg.get("hidraw") if is_dict else None
+        self.hidraw_enabled = isinstance(raw_rh, dict)
+        if self.hidraw_enabled:
+            def clamp(v):
+                return max(0, min(255, int(v)))
+            self.hidraw_weak_max = clamp(raw_rh.get("weak_max", 255))
+            self.hidraw_weak_min = min(self.hidraw_weak_max, clamp(raw_rh.get("weak_min", 1)))
+            self.hidraw_weak_off = clamp(raw_rh.get("weak_off", 0))
+            self.hidraw_strong_max = clamp(raw_rh.get("strong_max", 255))
+            self.hidraw_strong_min = min(self.hidraw_strong_max, clamp(raw_rh.get("strong_min", 1)))
+            self.hidraw_strong_off = clamp(raw_rh.get("strong_off", 0))
+            header_items = raw_rh.get("header") or []
+            self.hidraw_header = bytes(
+                (int(x, 0) if isinstance(x, str) else int(x)) & 0xFF for x in header_items
+            )
+            self.hidraw_swap_motors = bool(raw_rh.get("swap_motors", False))
+            self.hidraw_max_before_off = bool(raw_rh.get("max_before_off", False))
+        self.hidraw_fd = None
+        self.hidraw_path = None
+        self.prefix = prefix
+        self.device_id = device_id
+        self._virtual_rumble = virtual_rumble
+        self.device = None
+        self.supports_rumble = False
+        self.ff_backend = None
+        self.effect_map = {}
+        self.hidraw_effects = {}
+        self.playing_ids = set()
+        self._stop_timer = None
+        self._lock = threading.Lock()
+
+    def _scale_motor(self, val_16, min_val, max_val, off_val):
+        v = int(val_16)
+        if v <= 0 or max_val <= 0:
+            return off_val
+        scaled = int(round((v / 65535.0) * max_val))
+        return max(min_val, min(max_val, scaled))
+
+    def _rumble_packet(self, strong_16, weak_16):
+        w = self._scale_motor(weak_16, self.hidraw_weak_min, self.hidraw_weak_max, self.hidraw_weak_off)
+        s = self._scale_motor(strong_16, self.hidraw_strong_min, self.hidraw_strong_max, self.hidraw_strong_off)
+        m0, m1 = (s, w) if self.hidraw_swap_motors else (w, s)
+        pkt = self.hidraw_header + bytes([m0, m1])
+        if self.hidraw_max_before_off and (m0 == 0 or m1 == 0):
+            p0 = 0xFF if m0 == 0 else m0
+            p1 = 0xFF if m1 == 0 else m1
+            return [self.hidraw_header + bytes([p0, p1]), pkt]
+        return [pkt]
+
+    def _cancel_timer(self):
+        if self._stop_timer:
+            self._stop_timer.cancel()
+            self._stop_timer = None
+
+    def _stop_hidraw_unlocked(self):
+        self._cancel_timer()
+        self._write(self._rumble_packet(0, 0))
+
+    def _write(self, packets):
+        if not packets or self.hidraw_fd is None:
+            return
+        for packet in packets:
+            if not packet:
+                continue
+            try:
+                os.write(self.hidraw_fd, packet)
+            except OSError as err:
+                if err.errno == errno.ENODEV:
+                    return
+                print(f"[{self.prefix}] Warning: Failed writing to '{self.hidraw_path}': {err}")
+
+    def _on_stop_timer(self):
+        with self._lock:
+            self._stop_timer = None
+            self.playing_ids.clear()
+            if self.ff_backend == "hidraw":
+                self._stop_hidraw_unlocked()
+
+    def attach(self, device):
+        self.device = device
+        with self._lock:
+            self.effect_map.clear()
+            self.hidraw_effects.clear()
+            self.playing_ids.clear()
+            self._cancel_timer()
+            self.ff_backend = None
+            self.supports_rumble = False
+
+        if not self.enabled or device is None:
+            return
+
+        ff_caps = set(device.capabilities().get(e.EV_FF, []))
+        if e.FF_RUMBLE in ff_caps:
+            self.supports_rumble = True
+            self.ff_backend = "evdev"
+        elif self.hidraw_enabled:
+            path = None
+            try:
+                cur = os.path.realpath(f"/sys/class/input/{os.path.basename(device.path)}")
+                while cur and cur != "/" and not path:
+                    hidraw_dir = os.path.join(cur, "hidraw")
+                    if os.path.isdir(hidraw_dir):
+                        for entry in sorted(os.listdir(hidraw_dir)):
+                            if entry.startswith("hidraw") and os.path.exists(f"/dev/{entry}"):
+                                path = f"/dev/{entry}"
+                                break
+                    cur = os.path.dirname(cur)
+            except Exception:
+                path = None
+            try:
+                if path:
+                    self.hidraw_fd = os.open(path, os.O_RDWR)
+                    self.hidraw_path = path
+                    self.supports_rumble = True
+                    self.ff_backend = "hidraw"
+                    with self._lock:
+                        self._stop_hidraw_unlocked()
+                    print(f"[{self.prefix}] '{self.device_id}' lacks FF_RUMBLE; using rumble.hidraw at {path}.")
+            except OSError as err:
+                print(f"[{self.prefix}] Warning: Could not open '{path}': {err}")
+
+        if self.supports_rumble and self._virtual_rumble:
+            for eff in self._virtual_rumble.get_saved_effects():
+                self.upload(eff)
+
+    def upload(self, src_effect):
+        if not self.supports_rumble:
+            return
+        with self._lock:
+            t = src_effect.type
+            if t == e.FF_RUMBLE:
+                r = src_effect.u.ff_rumble_effect
+                strong, weak = r.strong_magnitude, r.weak_magnitude
+            elif t == e.FF_CONSTANT:
+                amp = min(65535, int(abs(src_effect.u.ff_constant_effect.level) * 2))
+                strong, weak = amp, amp
+            elif t == e.FF_PERIODIC:
+                amp = min(65535, int(abs(src_effect.u.ff_periodic_effect.magnitude) * 2))
+                strong, weak = amp, amp // 2
+            else:
+                strong, weak = 0, 0
+
+            if self.ff_backend == "evdev":
+                phys_id = self.effect_map.get(src_effect.id, -1)
+                for attempt in range(2):
+                    try:
+                        self.effect_map[src_effect.id] = self.device.upload_effect(
+                            ff.Effect(
+                                e.FF_RUMBLE, phys_id, src_effect.direction,
+                                src_effect.ff_trigger, src_effect.ff_replay,
+                                ff.EffectType(ff_rumble_effect=ff.Rumble(strong_magnitude=strong, weak_magnitude=weak)),
+                            )
+                        )
+                        return
+                    except OSError as err:
+                        # Device effect slots full: evict the oldest effect and retry once.
+                        if attempt == 0 and err.errno == errno.ENOSPC and phys_id == -1 and self.effect_map:
+                            oldest_virt_id, oldest_phys_id = next(iter(self.effect_map.items()))
+                            del self.effect_map[oldest_virt_id]
+                            self.playing_ids.discard(oldest_virt_id)
+                            try:
+                                self.device.erase_effect(oldest_phys_id)
+                            except OSError:
+                                pass
+                            if self._virtual_rumble:
+                                self._virtual_rumble.evict_effect(oldest_virt_id)
+                            continue
+                        print(f"[{self.prefix}] Warning: FF upload error: {err}")
+                        return
+            elif self.ff_backend == "hidraw":
+                self.hidraw_effects[src_effect.id] = (
+                    strong, weak,
+                    int(getattr(src_effect.ff_replay, "length", 0) or 0),
+                    int(getattr(src_effect.ff_replay, "delay", 0) or 0),
+                )
+
+    def play(self, virt_effect_id, repeat_count):
+        if not self.supports_rumble:
+            return
+        with self._lock:
+            if self.ff_backend == "evdev":
+                phys_id = self.effect_map.get(virt_effect_id)
+                if phys_id is not None:
+                    try:
+                        self.device.write(e.EV_FF, phys_id, repeat_count)
+                    except OSError as err:
+                        print(f"[{self.prefix}] Warning: FF play error: {err}")
+            elif self.ff_backend == "hidraw" and virt_effect_id in self.hidraw_effects:
+                s, w, length_ms, delay_ms = self.hidraw_effects[virt_effect_id]
+                if repeat_count <= 0:
+                    self.playing_ids.discard(virt_effect_id)
+                    if not self.playing_ids:
+                        self._stop_hidraw_unlocked()
+                    return
+                self.playing_ids.add(virt_effect_id)
+                self._write(self._rumble_packet(s, w))
+                self._cancel_timer()
+                total_ms = (delay_ms + length_ms * max(1, repeat_count)) if length_ms > 0 else 0
+                if total_ms > 0:
+                    t = threading.Timer(total_ms / 1000.0, self._on_stop_timer)
+                    t.daemon = True
+                    t.start()
+                    self._stop_timer = t
+
+    def erase(self, virt_effect_id):
+        with self._lock:
+            self.playing_ids.discard(virt_effect_id)
+            if self.ff_backend == "evdev":
+                phys_id = self.effect_map.pop(virt_effect_id, None)
+                if phys_id is not None:
+                    try:
+                        self.device.erase_effect(phys_id)
+                    except OSError:
+                        pass
+            elif self.ff_backend == "hidraw":
+                self.hidraw_effects.pop(virt_effect_id, None)
+                if not self.playing_ids:
+                    self._stop_hidraw_unlocked()
+
+    def close(self):
+        with self._lock:
+            if self.ff_backend == "hidraw":
+                self._stop_hidraw_unlocked()
+            self.effect_map.clear()
+            self.hidraw_effects.clear()
+            self.playing_ids.clear()
+            self.ff_backend = None
+            self.supports_rumble = False
+        if self.hidraw_fd is not None:
+            try:
+                os.close(self.hidraw_fd)
+            except OSError:
+                pass
+            self.hidraw_fd = None
+            self.hidraw_path = None
+        self.device = None
+
+class VirtualRumbleHandler:
+    def __init__(self, get_sessions):
+        self._get_sessions = get_sessions
+        self._uploaded_effects = {}
+        self._lock = threading.Lock()
+
+    def evict_effect(self, virt_effect_id):
+        with self._lock:
+            self._uploaded_effects.pop(virt_effect_id, None)
+
+    def get_saved_effects(self):
+        with self._lock:
+            return list(self._uploaded_effects.values())
+
+    def upload(self, src_effect):
+        with self._lock:
+            self._uploaded_effects.pop(src_effect.id, None)
+            self._uploaded_effects[src_effect.id] = src_effect
+            sessions = self._get_sessions()
+        for s in sessions:
+            s.rumble.upload(src_effect)
+
+    def erase(self, virt_effect_id):
+        with self._lock:
+            self._uploaded_effects.pop(virt_effect_id, None)
+            sessions = self._get_sessions()
+        for s in sessions:
+            s.rumble.erase(virt_effect_id)
+
+    def play(self, effect_id, repeat_count):
+        for s in self._get_sessions():
+            s.rumble.play(effect_id, repeat_count)
+
 class ActiveDeviceSession:
-    def __init__(self, config, ui, prefix):
+    def __init__(self, config, ui, prefix, virtual_rumble=None):
         self.config = config
         self.ui = ui
         self.prefix = prefix
@@ -114,33 +390,43 @@ class ActiveDeviceSession:
         self.exclusive = config.get("exclusive", True)
         self.mask = config.get("mask", True)
         self.axes_config, self.buttons_config = parse_config_mappings(config)
+        self.rumble = RumbleHandler(
+            config=config,
+            prefix=prefix,
+            device_id=self.device_id,
+            virtual_rumble=virtual_rumble,
+        )
         self.device = None
         self.current_path = None
 
     def connect(self, device_path):
-        self.current_path = device_path
-        self.device = InputDevice(device_path)
+        dev = InputDevice(device_path)
+        js_node = find_associated_js_node(dev) if self.mask else None
 
         if self.exclusive:
             print(f"[{self.prefix}] Grabbing exclusive access to '{self.device_id}' at {device_path}...")
-            self.device.grab()
+            dev.grab()
         else:
             print(f"[{self.prefix}] Opening '{self.device_id}' at {device_path} in passthrough mode...")
 
         if self.mask:
-            for path_attr in (device_path, find_associated_js_node(self.device)):
-                if path_attr:
+            for node in (device_path, js_node):
+                if node:
                     try:
-                        os.unlink(path_attr)
-                        print(f"[{self.prefix}] Unlinked node: {path_attr}")
+                        os.unlink(node)
+                        print(f"[{self.prefix}] Unlinked node: {node}")
                     except OSError as err:
-                        print(f"[{self.prefix}] Warning: Could not unlink {path_attr}: {err}")
+                        print(f"[{self.prefix}] Warning: Could not unlink {node}: {err}")
+
+        self.current_path = device_path
+        self.device = dev
+        self.rumble.attach(self.device)
 
     def reset_inputs(self):
-        for key_code in xpad_inputs[e.EV_KEY]:
+        for key_code in xpad_device["inputs"][e.EV_KEY]:
             self.ui.write(e.EV_KEY, key_code, 0)
 
-        for abs_code, _ in xpad_inputs[e.EV_ABS]:
+        for abs_code, _ in xpad_device["inputs"][e.EV_ABS]:
             self.ui.write(e.EV_ABS, abs_code, 0)
 
         self.ui.syn()
@@ -158,7 +444,7 @@ class ActiveDeviceSession:
                         mapped_val = axis_to_axis(
                             event.value, cfg["min"], cfg["max"],
                             tgt_min, tgt_max,
-                            center=cfg["center"], deadzone=cfg["deadzone"]
+                            neutral=cfg["neutral"], deadzone=cfg["deadzone"]
                         )
                         self.ui.write(e.EV_ABS, cfg["target"], mapped_val)
                     self.ui.syn()
@@ -179,6 +465,7 @@ class ActiveDeviceSession:
         return True
 
     def cleanup(self):
+        self.rumble.close()
         if self.device and self.exclusive:
             try:
                 self.device.ungrab()
@@ -200,6 +487,23 @@ class VirtualControllerHandler(threading.Thread):
         self.state_changed_event = state_changed_event
         self.prefix = prefix
         self.active_sessions = []
+        self.lock = threading.Lock()
+        self.rumble = VirtualRumbleHandler(self.get_active_sessions)
+
+    def _create_session(self, cfg):
+        return ActiveDeviceSession(cfg, self.ui, self.prefix, virtual_rumble=self.rumble)
+
+    def _active_sessions_locked(self):
+        self.active_sessions = [s for s in self.active_sessions if s.device is not None]
+        return list(self.active_sessions)
+
+    def get_active_sessions(self):
+        with self.lock:
+            return self._active_sessions_locked()
+
+    def add_session(self, session):
+        with self.lock:
+            self.active_sessions.append(session)
 
     def find_device_path(self, target_id):
         for path in list_devices():
@@ -223,13 +527,13 @@ class VirtualControllerHandler(threading.Thread):
             # 1. Check if any configured devices are already plugged in
             for cfg in self.configs:
                 target_id = cfg["device"]
-                if not any(s.config == cfg and s.device is not None for s in self.active_sessions):
+                if not any(s.config == cfg and s.device is not None for s in self.get_active_sessions()):
                     path = self.find_device_path(target_id)
                     if path:
                         print(f"[{self.prefix}] Found '{target_id}' connected at {path}")
-                        session = ActiveDeviceSession(cfg, self.ui, self.prefix)
+                        session = self._create_session(cfg)
                         session.connect(path)
-                        self.active_sessions.append(session)
+                        self.add_session(session)
                         self.state_changed_event.set()
 
             # 2. Wait via pyinotify for any missing device in this file's config list
@@ -238,22 +542,23 @@ class VirtualControllerHandler(threading.Thread):
 
             class EventHandler(pyinotify.ProcessEvent):
                 def __init__(self, outer_handler):
-                    self.outer_handler = outer_handler
+                    self.outer = outer_handler
 
                 def process_IN_CREATE(self, event):
                     if not event.name.startswith('event'):
                         return
                     candidate_path = os.path.join(event.path, event.name)
+                    active_now = self.outer.get_active_sessions()
                     try:
                         dev = InputDevice(candidate_path)
-                        for cfg in self.outer_handler.configs:
+                        for cfg in self.outer.configs:
                             target_id = cfg["device"]
-                            if dev.uniq == target_id or dev.name == target_id:
-                                if not any(s.config == cfg and s.device is not None for s in self.outer_handler.active_sessions):
-                                    dev.close()
-                                    print(f"[{self.outer_handler.prefix}] Target device '{target_id}' connected at {candidate_path}")
-                                    session = ActiveDeviceSession(cfg, self.outer_handler.ui, self.outer_handler.prefix)
-                                    raise DeviceFound(session, candidate_path)
+                            if (dev.uniq == target_id or dev.name == target_id) and not any(
+                                s.config == cfg and s.device is not None for s in active_now
+                            ):
+                                dev.close()
+                                print(f"[{self.outer.prefix}] Target device '{target_id}' connected at {candidate_path}")
+                                raise DeviceFound(self.outer._create_session(cfg), candidate_path)
                         dev.close()
                     except DeviceFound:
                         raise
@@ -264,7 +569,7 @@ class VirtualControllerHandler(threading.Thread):
             wm.add_watch('/dev/input', mask, rec=False)
 
             for cfg in self.configs:
-                if not any(s.config == cfg and s.device is not None for s in self.active_sessions):
+                if not any(s.config == cfg and s.device is not None for s in self.get_active_sessions()):
                     print(f"[{self.prefix}] Waiting for device '{cfg['device']}' to be connected...")
 
             matched_session = None
@@ -280,7 +585,7 @@ class VirtualControllerHandler(threading.Thread):
 
             if matched_session and matched_path:
                 matched_session.connect(matched_path)
-                self.active_sessions.append(matched_session)
+                self.add_session(matched_session)
                 self.state_changed_event.set()
 
 def main():
@@ -307,36 +612,62 @@ def main():
         prefix = f"xpad{idx + 1}"
         print(f"[{prefix}] Virtual controller active. Initializing {len(file_configs) if isinstance(file_configs, list) else 1} configuration handler(s) from '{path}'...")
 
-        ui = UInput(xpad_inputs, name=pad_name, vendor=0x045e, product=0x028e, version=0x110)
-        uinput_contexts.append(ui)
+        ui = UInput(xpad_device["inputs"], name=pad_name, vendor=xpad_device["vendor"], product=xpad_device["product"], version=xpad_device["version"])
+        uinput_contexts.append((ui, prefix))
 
         handler = VirtualControllerHandler(file_configs, ui, state_changed_event, prefix)
         handler.start()
-        handlers.append(handler)
+        handlers.append((handler, ui))
 
     try:
         while True:
-            all_sessions = []
-            for h in handlers:
-                h.active_sessions = [s for s in h.active_sessions if s.device is not None]
-                all_sessions.extend(h.active_sessions)
-
-            if not all_sessions:
-                state_changed_event.clear()
-                state_changed_event.wait()
-                continue
+            all_sessions, ui_to_rumble = [], {}
+            for h, ui in handlers:
+                all_sessions.extend(h.get_active_sessions())
+                ui_to_rumble[ui.fd] = h.rumble
 
             with selectors.DefaultSelector() as sel:
                 for s in all_sessions:
-                    sel.register(s.device.fd, selectors.EVENT_READ, s)
+                    sel.register(s.device.fd, selectors.EVENT_READ, ("input", s))
+                for ui, _ in uinput_contexts:
+                    sel.register(ui.fd, selectors.EVENT_READ, ("uinput", ui))
 
-                for key, _ in sel.select(timeout=1.0):
-                    key.data.handle_events()
+                events = sel.select(timeout=1.0)
+                if not events and not all_sessions:
+                    state_changed_event.clear()
+                    state_changed_event.wait(timeout=1.0)
+                    continue
 
+                for key, _ in events:
+                    kind, obj = key.data
+                    if kind == "input":
+                        obj.handle_events()
+                    elif kind == "uinput":
+                        rumble = ui_to_rumble[obj.fd]
+                        try:
+                            for event in obj.read():
+                                if event.type == e.EV_UINPUT and event.code == e.UI_FF_UPLOAD:
+                                    upload = obj.begin_upload(event.value)
+                                    try:
+                                        rumble.upload(upload.effect)
+                                        upload.retval = 0
+                                    finally:
+                                        obj.end_upload(upload)
+                                elif event.type == e.EV_UINPUT and event.code == e.UI_FF_ERASE:
+                                    erase = obj.begin_erase(event.value)
+                                    try:
+                                        rumble.erase(erase.effect_id)
+                                        erase.retval = 0
+                                    finally:
+                                        obj.end_erase(erase)
+                                elif event.type == e.EV_FF:
+                                    rumble.play(event.code, event.value)
+                        except BlockingIOError:
+                            pass
     except KeyboardInterrupt:
         print("Stopping service...")
     finally:
-        for ui in uinput_contexts:
+        for ui, _ in uinput_contexts:
             ui.close()
 
 if __name__ == "__main__":

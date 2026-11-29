@@ -3,6 +3,13 @@
     "device": "小米蓝牙手柄",
     "exclusive": true,
     "mask": true,
+    "rumble": {
+      "enabled": true,
+      "hidraw": {
+        "header": [32],
+        "max_before_off": true
+      }
+    },
     "axes": [
       {
         "name": "ABS_X",
@@ -37,7 +44,7 @@
         "min": 0,
         "max": 255,
         "deadzone": 1,
-        "center": 0,
+        "neutral": 0,
         "target": "ABS_Z"
       },
       {
@@ -45,7 +52,7 @@
         "min": 0,
         "max": 255,
         "deadzone": 1,
-        "center": 0,
+        "neutral": 0,
         "target": "ABS_RZ"
       },
       {
