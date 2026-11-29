@@ -85,12 +85,17 @@ def parse_config_mappings(config):
         code = getattr(e, ax["name"], None)
         tgt_code = getattr(e, ax["target"], None)
         if code is not None and tgt_code is not None:
+            neutral = ax.get("neutral")
+            invert = bool(ax.get("invert", False))
+            if invert and neutral is not None:
+                neutral = ax["min"] + ax["max"] - neutral
             axes_config[code] = {
                 "target": tgt_code,
                 "min": ax["min"],
                 "max": ax["max"],
-                "neutral": ax.get("neutral"),
-                "deadzone": ax.get("deadzone", 0)
+                "neutral": neutral,
+                "deadzone": ax.get("deadzone", 0),
+                "invert": invert
             }
 
     buttons_config = {}
@@ -436,13 +441,14 @@ class ActiveDeviceSession:
             for event in self.device.read():
                 if event.type == e.EV_ABS and event.code in self.axes_config:
                     cfg = self.axes_config[event.code]
+                    value = cfg["min"] + cfg["max"] - event.value if cfg["invert"] else event.value
                     if event.code in (e.ABS_HAT0X, e.ABS_HAT0Y):
-                        self.ui.write(e.EV_ABS, cfg["target"], event.value)
+                        self.ui.write(e.EV_ABS, cfg["target"], value)
                     else:
                         tgt_max = 255 if cfg["target"] in (e.ABS_Z, e.ABS_RZ) else 32767
                         tgt_min = 0 if tgt_max == 255 else -32767
                         mapped_val = axis_to_axis(
-                            event.value, cfg["min"], cfg["max"],
+                            value, cfg["min"], cfg["max"],
                             tgt_min, tgt_max,
                             neutral=cfg["neutral"], deadzone=cfg["deadzone"]
                         )

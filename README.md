@@ -40,6 +40,7 @@ Device inputs are mapped to virtual Xbox 360 (`evdev`) axes and buttons using `a
   * **`target`**: Target Xbox `evdev` axis name (e.g., `"ABS_X"`, `"ABS_Z"`).
   * **`min`** / **`max`**: Source axis range bounds.
   * **`neutral`**: Source axis inactive value (defaults to midpoint of `min` and `max` for thumbsticks; needs to be explicitly set for triggers, typically `0`).
+  * **`invert`** (`false`): Reverses the axis direction (for devices reporting e.g. pedals or a Y axis the opposite way). `neutral` is given in the device's original (non-inverted) values.
   * **`deadzone`** (`0`): Deadzone around `neutral`. Set to `1` for gamepads with lower resolution axes to avoid non-zero neutral value caused by rounding issues.
 * **`buttons`**: List of button/key mappings from source `evdev` `KEY_*`/`BTN_*` codes to target `BTN_*` (digital) or `ABS_*` (analog) codes:
   * **`name`**: Source `evdev` key or button name (e.g., `"BTN_A"`).
