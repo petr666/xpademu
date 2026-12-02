@@ -7,9 +7,16 @@ import glob
 import json
 import errno
 import threading
+import traceback
 import selectors
 from evdev import UInput, AbsInfo, ecodes as e, InputDevice, list_devices, ff
 import pyinotify
+
+sys.stdout.reconfigure(line_buffering=True)
+if os.environ.get("JOURNAL_STREAM"):
+    ERR, WARN, INFO = "<3>", "<4>", "<6>"
+else:
+    ERR = WARN = INFO = ""
 
 xpad_device = {
     "vendor": 0x045e,
@@ -208,7 +215,7 @@ class RumbleHandler:
             except OSError as err:
                 if err.errno == errno.ENODEV:
                     return
-                print(f"[{self.prefix}] Warning: Failed writing to '{self.hidraw_path}': {err}")
+                print(f"{WARN}[{self.prefix}] Warning: Failed writing to '{self.hidraw_path}': {err}")
 
     def _on_effect_timer(self, virt_effect_id):
         with self._lock:
@@ -259,9 +266,9 @@ class RumbleHandler:
                     self.ff_backend = "hidraw"
                     with self._lock:
                         self._stop_hidraw()
-                    print(f"[{self.prefix}] '{self.device_id}' lacks FF_RUMBLE; using rumble.hidraw at {path}.")
+                    print(f"{INFO}[{self.prefix}] '{self.device_id}' lacks FF_RUMBLE; using rumble.hidraw at {path}.")
             except OSError as err:
-                print(f"[{self.prefix}] Warning: Could not open '{path}': {err}")
+                print(f"{WARN}[{self.prefix}] Warning: Could not open '{path}': {err}")
 
         if self.supports_rumble and self._virtual_rumble:
             for eff in self._virtual_rumble.get_saved_effects():
@@ -310,7 +317,7 @@ class RumbleHandler:
                             if self._virtual_rumble:
                                 self._virtual_rumble.evict_effect(oldest_virt_id)
                             continue
-                        print(f"[{self.prefix}] Warning: FF upload error: {err}")
+                        print(f"{WARN}[{self.prefix}] Warning: FF upload error: {err}")
                         return
             elif self.ff_backend == "hidraw":
                 self.hidraw_effects[src_effect.id] = (
@@ -332,7 +339,7 @@ class RumbleHandler:
                     try:
                         self.device.write(e.EV_FF, phys_id, repeat_count)
                     except OSError as err:
-                        print(f"[{self.prefix}] Warning: FF play error: {err}")
+                        print(f"{WARN}[{self.prefix}] Warning: FF play error: {err}")
             elif self.ff_backend == "hidraw" and virt_effect_id in self.hidraw_effects:
                 s, w, length_ms, delay_ms = self.hidraw_effects[virt_effect_id]
                 self._cancel_effect_timer(virt_effect_id)
@@ -442,19 +449,19 @@ class ActiveDeviceSession:
         js_node = find_associated_js_node(dev) if self.mask else None
 
         if self.exclusive:
-            print(f"[{self.prefix}] Grabbing exclusive access to '{self.device_id}' at {device_path}...")
+            print(f"{INFO}[{self.prefix}] Grabbing exclusive access to '{self.device_id}' at {device_path}...")
             dev.grab()
         else:
-            print(f"[{self.prefix}] Opening '{self.device_id}' at {device_path} in passthrough mode...")
+            print(f"{INFO}[{self.prefix}] Opening '{self.device_id}' at {device_path} in passthrough mode...")
 
         if self.mask:
             for node in (device_path, js_node):
                 if node:
                     try:
                         os.unlink(node)
-                        print(f"[{self.prefix}] Unlinked node: {node}")
+                        print(f"{INFO}[{self.prefix}] Unlinked node: {node}")
                     except OSError as err:
-                        print(f"[{self.prefix}] Warning: Could not unlink {node}: {err}")
+                        print(f"{WARN}[{self.prefix}] Warning: Could not unlink {node}: {err}")
 
         self.current_path = device_path
         self.device = dev
@@ -497,7 +504,7 @@ class ActiveDeviceSession:
         except BlockingIOError:
             pass
         except (OSError, IOError):
-            print(f"[{self.prefix}] Device '{self.device_id}' disconnected, waiting for re-connection...")
+            print(f"{INFO}[{self.prefix}] Device '{self.device_id}' disconnected, waiting for re-connection...")
             self.reset_inputs()
             self.cleanup()
             return False
@@ -569,7 +576,7 @@ class VirtualControllerHandler(threading.Thread):
                 if not any(s.config == cfg and s.device is not None for s in self.get_active_sessions()):
                     path = self.find_device_path(target_id)
                     if path:
-                        print(f"[{self.prefix}] Found '{target_id}' connected at {path}")
+                        print(f"{INFO}[{self.prefix}] Found '{target_id}' connected at {path}")
                         session = self._create_session(cfg)
                         session.connect(path)
                         self.add_session(session)
@@ -596,7 +603,7 @@ class VirtualControllerHandler(threading.Thread):
                                 s.config == cfg and s.device is not None for s in active_now
                             ):
                                 dev.close()
-                                print(f"[{self.outer.prefix}] Target device '{target_id}' connected at {candidate_path}")
+                                print(f"{INFO}[{self.outer.prefix}] Target device '{target_id}' connected at {candidate_path}")
                                 raise DeviceFound(self.outer._create_session(cfg), candidate_path)
                         dev.close()
                     except DeviceFound:
@@ -609,7 +616,7 @@ class VirtualControllerHandler(threading.Thread):
 
             for cfg in self.configs:
                 if not any(s.config == cfg and s.device is not None for s in self.get_active_sessions()):
-                    print(f"[{self.prefix}] Waiting for device '{cfg['device']}' to be connected...")
+                    print(f"{INFO}[{self.prefix}] Waiting for device '{cfg['device']}' to be connected...")
 
             matched_session = None
             matched_path = None
@@ -629,27 +636,38 @@ class VirtualControllerHandler(threading.Thread):
 
 def main():
     if len(sys.argv) < 2:
-        print(f"Usage: xpademu <config1.json> [<config2.json> ...]")
-        sys.exit(0)
+        print(f"{ERR}Usage: xpademu <config1.json> [<config2.json> ...]")
+        sys.exit(1)
 
     file_paths = []
     for arg in sys.argv[1:]:
         matches = sorted(glob.glob(arg))
         file_paths.extend(matches if matches else [arg])
 
-    print("Registering virtual Xbox 360 controller...")
+    configs = []
+    for path in file_paths:
+        try:
+            with open(path, "r") as f:
+                configs.append(json.load(f))
+        except FileNotFoundError:
+            print(f"{ERR}Error: Config file '{path}' does not exist.")
+            sys.exit(1)
+        except json.JSONDecodeError:
+            print(f"{ERR}Error: Config file '{path}' is not valid JSON.")
+            sys.exit(1)
+
+    print(f"{INFO}Registering virtual Xbox 360 controller...")
 
     uinput_contexts = []
     handlers = []
     state_changed_event = threading.Event()
 
     for idx, path in enumerate(file_paths):
-        with open(path, "r") as f:
-            file_configs = json.load(f)
+        file_configs = configs[idx]
 
         pad_name = "Microsoft X-Box 360 pad" if len(file_paths) == 1 else f"Microsoft X-Box 360 pad ({idx + 1})"
         prefix = f"xpad{idx + 1}"
-        print(f"[{prefix}] Virtual controller active. Initializing {len(file_configs) if isinstance(file_configs, list) else 1} configuration handler(s) from '{path}'...")
+        print(f"{INFO}[{prefix}] Virtual controller active. Initializing {len(file_configs) if isinstance(file_configs, list) else 1} configuration handler(s) from '{path}'...")
 
         ui = UInput(xpad_device["inputs"], name=pad_name, vendor=xpad_device["vendor"], product=xpad_device["product"], version=xpad_device["version"])
         uinput_contexts.append((ui, prefix))
@@ -704,10 +722,28 @@ def main():
                         except BlockingIOError:
                             pass
     except KeyboardInterrupt:
-        print("Stopping service...")
+        print(f"{INFO}Stopping service...")
     finally:
         for ui, _ in uinput_contexts:
             ui.close()
 
+def _log_exception(header, exc_type, exc_value, exc_tb):
+    text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+    lines = [header] + text.rstrip("\n").split("\n")
+    print("\n".join(f"{ERR}{line}" for line in lines), flush=True)
+
+def _thread_excepthook(args):
+    name = args.thread.name if args.thread else "?"
+    _log_exception(f"Uncaught exception in thread '{name}':", args.exc_type, args.exc_value, args.exc_traceback)
+    sys.stdout.flush()
+    os._exit(1)
+
 if __name__ == "__main__":
-    main()
+    threading.excepthook = _thread_excepthook
+    try:
+        main()
+    except SystemExit:
+        raise
+    except BaseException:
+        _log_exception("Fatal: uncaught exception, xpademu is crashing:", *sys.exc_info())
+        sys.exit(1)
