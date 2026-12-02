@@ -143,8 +143,10 @@ class RumbleHandler:
         self.ff_backend = None
         self.effect_map = {}
         self.hidraw_effects = {}
-        self.playing_ids = set()
-        self._stop_timer = None
+        self.playing_effects = {}
+        self._effect_timers = {}
+        self._hidraw_active_m0 = False
+        self._hidraw_active_m1 = False
         self._lock = threading.Lock()
 
     def _scale_motor(self, val_16, min_val, max_val, off_val):
@@ -159,19 +161,40 @@ class RumbleHandler:
         s = self._scale_motor(strong_16, self.hidraw_strong_min, self.hidraw_strong_max, self.hidraw_strong_off)
         m0, m1 = (s, w) if self.hidraw_swap_motors else (w, s)
         pkt = self.hidraw_header + bytes([m0, m1])
-        if self.hidraw_max_before_off and (m0 == 0 or m1 == 0):
-            p0 = 0xFF if m0 == 0 else m0
-            p1 = 0xFF if m1 == 0 else m1
-            return [self.hidraw_header + bytes([p0, p1]), pkt]
-        return [pkt]
+        packets = []
+        if self.hidraw_max_before_off:
+            turning_off_0 = self._hidraw_active_m0 and m0 == 0
+            turning_off_1 = self._hidraw_active_m1 and m1 == 0
+            if turning_off_0 or turning_off_1:
+                p0 = 0xFF if turning_off_0 else m0
+                p1 = 0xFF if turning_off_1 else m1
+                packets.append(self.hidraw_header + bytes([p0, p1]))
+        packets.append(pkt)
+        self._hidraw_active_m0 = m0 > 0
+        self._hidraw_active_m1 = m1 > 0
+        return packets
 
-    def _cancel_timer(self):
-        if self._stop_timer:
-            self._stop_timer.cancel()
-            self._stop_timer = None
+    def _cancel_effect_timer(self, virt_effect_id):
+        timer = self._effect_timers.pop(virt_effect_id, None)
+        if timer:
+            timer.cancel()
 
-    def _stop_hidraw_unlocked(self):
-        self._cancel_timer()
+    def _cancel_all_timers(self):
+        for timer in self._effect_timers.values():
+            timer.cancel()
+        self._effect_timers.clear()
+
+    def _update_hidraw(self):
+        if self.playing_effects:
+            strong = max(s for s, _ in self.playing_effects.values())
+            weak = max(w for _, w in self.playing_effects.values())
+        else:
+            strong, weak = 0, 0
+        self._write(self._rumble_packet(strong, weak))
+
+    def _stop_hidraw(self):
+        self._cancel_all_timers()
+        self.playing_effects.clear()
         self._write(self._rumble_packet(0, 0))
 
     def _write(self, packets):
@@ -187,20 +210,23 @@ class RumbleHandler:
                     return
                 print(f"[{self.prefix}] Warning: Failed writing to '{self.hidraw_path}': {err}")
 
-    def _on_stop_timer(self):
+    def _on_effect_timer(self, virt_effect_id):
         with self._lock:
-            self._stop_timer = None
-            self.playing_ids.clear()
-            if self.ff_backend == "hidraw":
-                self._stop_hidraw_unlocked()
+            self._effect_timers.pop(virt_effect_id, None)
+            if virt_effect_id in self.playing_effects:
+                del self.playing_effects[virt_effect_id]
+                if self.ff_backend == "hidraw":
+                    self._update_hidraw()
 
     def attach(self, device):
         self.device = device
         with self._lock:
             self.effect_map.clear()
             self.hidraw_effects.clear()
-            self.playing_ids.clear()
-            self._cancel_timer()
+            self.playing_effects.clear()
+            self._cancel_all_timers()
+            self._hidraw_active_m0 = False
+            self._hidraw_active_m1 = False
             self.ff_backend = None
             self.supports_rumble = False
 
@@ -232,7 +258,7 @@ class RumbleHandler:
                     self.supports_rumble = True
                     self.ff_backend = "hidraw"
                     with self._lock:
-                        self._stop_hidraw_unlocked()
+                        self._stop_hidraw()
                     print(f"[{self.prefix}] '{self.device_id}' lacks FF_RUMBLE; using rumble.hidraw at {path}.")
             except OSError as err:
                 print(f"[{self.prefix}] Warning: Could not open '{path}': {err}")
@@ -275,7 +301,8 @@ class RumbleHandler:
                         if attempt == 0 and err.errno == errno.ENOSPC and phys_id == -1 and self.effect_map:
                             oldest_virt_id, oldest_phys_id = next(iter(self.effect_map.items()))
                             del self.effect_map[oldest_virt_id]
-                            self.playing_ids.discard(oldest_virt_id)
+                            self.playing_effects.pop(oldest_virt_id, None)
+                            self._cancel_effect_timer(oldest_virt_id)
                             try:
                                 self.device.erase_effect(oldest_phys_id)
                             except OSError:
@@ -291,6 +318,9 @@ class RumbleHandler:
                     int(getattr(src_effect.ff_replay, "length", 0) or 0),
                     int(getattr(src_effect.ff_replay, "delay", 0) or 0),
                 )
+                if src_effect.id in self.playing_effects:
+                    self.playing_effects[src_effect.id] = (strong, weak)
+                    self._update_hidraw()
 
     def play(self, virt_effect_id, repeat_count):
         if not self.supports_rumble:
@@ -305,24 +335,24 @@ class RumbleHandler:
                         print(f"[{self.prefix}] Warning: FF play error: {err}")
             elif self.ff_backend == "hidraw" and virt_effect_id in self.hidraw_effects:
                 s, w, length_ms, delay_ms = self.hidraw_effects[virt_effect_id]
+                self._cancel_effect_timer(virt_effect_id)
                 if repeat_count <= 0:
-                    self.playing_ids.discard(virt_effect_id)
-                    if not self.playing_ids:
-                        self._stop_hidraw_unlocked()
+                    self.playing_effects.pop(virt_effect_id, None)
+                    self._update_hidraw()
                     return
-                self.playing_ids.add(virt_effect_id)
-                self._write(self._rumble_packet(s, w))
-                self._cancel_timer()
+                self.playing_effects[virt_effect_id] = (s, w)
                 total_ms = (delay_ms + length_ms * max(1, repeat_count)) if length_ms > 0 else 0
                 if total_ms > 0:
-                    t = threading.Timer(total_ms / 1000.0, self._on_stop_timer)
+                    t = threading.Timer(total_ms / 1000.0, self._on_effect_timer, args=(virt_effect_id,))
                     t.daemon = True
+                    self._effect_timers[virt_effect_id] = t
                     t.start()
-                    self._stop_timer = t
+                self._update_hidraw()
 
     def erase(self, virt_effect_id):
         with self._lock:
-            self.playing_ids.discard(virt_effect_id)
+            self._cancel_effect_timer(virt_effect_id)
+            was_playing = self.playing_effects.pop(virt_effect_id, None) is not None
             if self.ff_backend == "evdev":
                 phys_id = self.effect_map.pop(virt_effect_id, None)
                 if phys_id is not None:
@@ -332,16 +362,19 @@ class RumbleHandler:
                         pass
             elif self.ff_backend == "hidraw":
                 self.hidraw_effects.pop(virt_effect_id, None)
-                if not self.playing_ids:
-                    self._stop_hidraw_unlocked()
+                if was_playing:
+                    self._update_hidraw()
 
     def close(self):
         with self._lock:
             if self.ff_backend == "hidraw":
-                self._stop_hidraw_unlocked()
+                self._stop_hidraw()
             self.effect_map.clear()
             self.hidraw_effects.clear()
-            self.playing_ids.clear()
+            self.playing_effects.clear()
+            self._cancel_all_timers()
+            self._hidraw_active_m0 = False
+            self._hidraw_active_m1 = False
             self.ff_backend = None
             self.supports_rumble = False
         if self.hidraw_fd is not None:

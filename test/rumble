@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+import sys
+import time
+from evdev import InputDevice, ecodes as e, ff
+
+MAX_MAG = 0xFFFF
+HALF_MAG = 0x8000  # ~50% of 0xFFFF
+
+
+def set_rumble(dev: InputDevice, effect_id: int, strong: int, weak: int, length_ms: int = 0) -> int:
+    strong = max(0, min(MAX_MAG, int(strong)))
+    weak = max(0, min(MAX_MAG, int(weak)))
+    eff = ff.Effect(
+        e.FF_RUMBLE,
+        effect_id,
+        0,
+        ff.Trigger(0, 0),
+        ff.Replay(length_ms, 0),
+        ff.EffectType(ff_rumble_effect=ff.Rumble(strong_magnitude=strong, weak_magnitude=weak)),
+    )
+    new_id = dev.upload_effect(eff)
+    dev.write(e.EV_FF, new_id, 1)
+    return new_id
+
+
+def stop_rumble(dev: InputDevice, effect_id: int) -> int:
+    if effect_id >= 0:
+        try:
+            dev.write(e.EV_FF, effect_id, 0)
+        except OSError:
+            pass
+    return set_rumble(dev, effect_id, 0, 0, length_ms=0)
+
+
+def ramp_up(
+    dev: InputDevice,
+    effect_id: int,
+    duration_s: float = 2.0,
+    steps: int = 20,
+    ramp_strong: bool = False,
+    ramp_weak: bool = False,
+    base_strong: int = 0,
+    base_weak: int = 0,
+) -> int:
+    step_dt = duration_s / steps
+    for i in range(1, steps + 1):
+        frac = i / steps
+        s = int(round(MAX_MAG * frac)) if ramp_strong else base_strong
+        w = int(round(MAX_MAG * frac)) if ramp_weak else base_weak
+        effect_id = set_rumble(dev, effect_id, s, w, length_ms=int(step_dt * 1000) + 100)
+        time.sleep(step_dt)
+    return effect_id
+
+
+def run_tests(dev_path: str) -> None:
+    dev = InputDevice(dev_path)
+    if e.FF_RUMBLE not in dev.capabilities().get(e.EV_FF, []):
+        print(f"Device '{dev_path}' does not support EV_FF / FF_RUMBLE.")
+        dev.close()
+        return
+
+    eff_id = -1
+    ramp_id = -1
+
+    def cleanup_round():
+        nonlocal eff_id, ramp_id
+        ramp_id = stop_rumble(dev, ramp_id)
+        eff_id = stop_rumble(dev, eff_id)
+        time.sleep(1.0)
+
+    try:
+        print("Single effects tests:")
+
+        print("\t- Weak motor at 50% for 2 seconds")
+        eff_id = set_rumble(dev, eff_id, 0, HALF_MAG, length_ms=2500)
+        time.sleep(2.0)
+        cleanup_round()
+
+        print("\t- Strong motor at 50% for 2 seconds")
+        eff_id = set_rumble(dev, eff_id, HALF_MAG, 0, length_ms=2500)
+        time.sleep(2.0)
+        cleanup_round()
+
+        print("\t- Both motors at 50% for 2 seconds")
+        eff_id = set_rumble(dev, eff_id, HALF_MAG, HALF_MAG, length_ms=2500)
+        time.sleep(2.0)
+        cleanup_round()
+
+        print("\t- Ramp up weak motor from 0 to max over 2 seconds")
+        eff_id = ramp_up(dev, eff_id, duration_s=2.0, ramp_weak=True)
+        cleanup_round()
+
+        print("\t- Ramp up strong motor from 0 to max over 2 seconds")
+        eff_id = ramp_up(dev, eff_id, duration_s=2.0, ramp_strong=True)
+        cleanup_round()
+
+        print("\t- Ramp up both motors from 0 to max over 2 seconds")
+        eff_id = ramp_up(dev, eff_id, duration_s=2.0, ramp_strong=True, ramp_weak=True)
+        cleanup_round()
+
+        print("\nEffects merging tests:")
+
+        print("\t- Weak motor at 50% for 4 seconds, ramp up weak motor after 1 second")
+        eff_id = set_rumble(dev, eff_id, 0, HALF_MAG, length_ms=4500)
+        time.sleep(1.0)
+        ramp_id = ramp_up(dev, ramp_id, duration_s=2.0, ramp_weak=True)
+        time.sleep(1.0)
+        cleanup_round()
+
+        print("\t- Weak motor at 50% for 4 seconds, ramp up strong motor after 1 second")
+        eff_id = set_rumble(dev, eff_id, 0, HALF_MAG, length_ms=4500)
+        time.sleep(1.0)
+        ramp_id = ramp_up(dev, ramp_id, duration_s=2.0, ramp_strong=True)
+        time.sleep(1.0)
+        cleanup_round()
+
+        print("\t- Weak motor at 50% for 4 seconds, ramp up both motors after 1 second")
+        eff_id = set_rumble(dev, eff_id, 0, HALF_MAG, length_ms=4500)
+        time.sleep(1.0)
+        ramp_id = ramp_up(dev, ramp_id, duration_s=2.0, ramp_strong=True, ramp_weak=True)
+        time.sleep(1.0)
+        cleanup_round()
+
+        print("\t- Strong motor at 50% for 4 seconds, ramp up weak motor after 1 second")
+        eff_id = set_rumble(dev, eff_id, HALF_MAG, 0, length_ms=4500)
+        time.sleep(1.0)
+        ramp_id = ramp_up(dev, ramp_id, duration_s=2.0, ramp_weak=True)
+        time.sleep(1.0)
+        cleanup_round()
+
+        print("\t- Strong motor at 50% for 4 seconds, ramp up strong motor after 1 second")
+        eff_id = set_rumble(dev, eff_id, HALF_MAG, 0, length_ms=4500)
+        time.sleep(1.0)
+        ramp_id = ramp_up(dev, ramp_id, duration_s=2.0, ramp_strong=True)
+        time.sleep(1.0)
+        cleanup_round()
+
+        print("\t- Strong motor at 50% for 4 seconds, ramp up both motors after 1 second")
+        eff_id = set_rumble(dev, eff_id, HALF_MAG, 0, length_ms=4500)
+        time.sleep(1.0)
+        ramp_id = ramp_up(dev, ramp_id, duration_s=2.0, ramp_strong=True, ramp_weak=True)
+        time.sleep(1.0)
+        cleanup_round()
+
+        print("\t- Both motors at 50% for 4 seconds, ramp up both motors after 1 second")
+        eff_id = set_rumble(dev, eff_id, HALF_MAG, HALF_MAG, length_ms=4500)
+        time.sleep(1.0)
+        ramp_id = ramp_up(dev, ramp_id, duration_s=2.0, ramp_strong=True, ramp_weak=True)
+        time.sleep(1.0)
+        cleanup_round()
+
+        print("\nAll rumble tests completed.")
+    finally:
+        for eid in (eff_id, ramp_id):
+            if eid >= 0:
+                try:
+                    dev.write(e.EV_FF, eid, 0)
+                    dev.erase_effect(eid)
+                except OSError:
+                    pass
+        dev.close()
+
+
+def main() -> None:
+    if len(sys.argv) != 2:
+        print(f"Usage: {sys.argv[0]} /dev/input/eventXY")
+        sys.exit(1)
+    run_tests(sys.argv[1])
+
+
+if __name__ == "__main__":
+    main()
