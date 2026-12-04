@@ -34,7 +34,7 @@ jobs:
           docker run --rm \
             -v "$GITHUB_WORKSPACE:/github/workspace" -w /github/workspace \
             -e VERSION="$VERSION" fedora:latest bash -ec '
-              dnf install -y rpm-build rpmdevtools make findutils git
+              dnf install -y rpm-build rpmdevtools make findutils git systemd-rpm-macros
               git config --global --add safe.directory /github/workspace
               rpmdev-setuptree
               git archive --format=tar.gz --prefix=xpademu/ HEAD > "$HOME/rpmbuild/SOURCES/xpademu.tar.gz"
